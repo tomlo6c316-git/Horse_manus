@@ -132,6 +132,50 @@ def safe_csv_filename(filename):
     if not name.lower().endswith('.csv'):
         name += '.csv'
     return name or 'upload.csv'
+
+def manual_race_time_path(date_str, venue):
+    date_tag = datetime.strptime(date_str, "%Y-%m-%d").strftime("%Y%m%d")
+    return f"data/manual_race_times/{date_tag}_{venue}.json"
+
+@st.cache_data(ttl=300)
+def load_manual_race_times(date_str, venue):
+    """Load a saved manual race schedule from the configured GitHub data branch."""
+    if not GITHUB_CSV_ENABLED:
+        return {}, None
+    path = manual_race_time_path(date_str, venue)
+    try:
+        payload = download_file_bytes(
+            GITHUB_CSV_CONFIG['owner'], GITHUB_CSV_CONFIG['repo'], path,
+            GITHUB_CSV_CONFIG['branch'], GITHUB_CSV_CONFIG['token']
+        )
+        saved = json.loads(payload.decode('utf-8'))
+        if saved.get('race_date') != date_str or saved.get('venue') != venue:
+            return {}, "GitHub手動時間表的日期或場地不符，未載入。"
+        times = saved.get('post_times', {})
+        return {str(k): str(v) for k, v in times.items()}, None
+    except Exception as exc:
+        if 'HTTP 404' in str(exc):
+            return {}, None
+        return {}, f"GitHub手動時間表讀取失敗：{type(exc).__name__}: {exc}"
+
+def save_manual_race_times(date_str, venue, post_times):
+    """Persist manually entered race times only after an explicit save action."""
+    if not GITHUB_CSV_ENABLED:
+        raise RuntimeError("未啟用GitHub CSV設定，無法跨工作階段儲存手動時間。")
+    payload = {
+        'race_date': date_str,
+        'venue': venue,
+        'post_times': {str(k): str(v) for k, v in sorted(post_times.items())},
+        'updated_at': datetime.now(hk_timezone).isoformat(),
+    }
+    path = manual_race_time_path(date_str, venue)
+    return upload_file_bytes(
+        GITHUB_CSV_CONFIG['owner'], GITHUB_CSV_CONFIG['repo'], path,
+        GITHUB_CSV_CONFIG['branch'], GITHUB_CSV_CONFIG['token'],
+        json.dumps(payload, ensure_ascii=False, indent=2).encode('utf-8'),
+        f"Save manual HKJC race times {date_str} {venue}"
+    )
+
 FEATURE_COLS_15 = [
     'market_implied_prob', '獨贏賠率', 'odds_rank', 'is_favorite',
     '排位檔位', 'weight_diff', 'weight_rank',
@@ -1006,41 +1050,6 @@ def fetch_live_odds(date_str, venue, race_no=None):
         return None, None, f"連線錯誤：{exc}"
     except (ValueError, TypeError, KeyError) as exc:
         return None, None, f"解析回應錯誤：{exc}"
-
-RACE_TIMES_QUERY = """query raceTimes($date: String, $venueCode: String) {
-  raceMeetings(date: $date, venueCode: $venueCode) {
-    races {
-      no
-      postTime
-    }
-  }
-}"""
-
-@st.cache_data(ttl=10)
-def fetch_race_post_times(date_str, venue):
-    """從 HKJC GraphQL 取得當日各場官方開跑時間"""
-    body = {
-        "operationName": "raceTimes",
-        "variables": {"date": date_str, "venueCode": venue},
-        "query": RACE_TIMES_QUERY,
-    }
-    try:
-        resp = requests.post(GRAPHQL_URL, headers=GRAPHQL_HEADERS, json=body, timeout=10)
-        resp.raise_for_status()
-        meetings = (resp.json().get("data") or {}).get("raceMeetings") or []
-        if not meetings:
-            return {}
-        times_map = {}
-        hk_tz = timezone(timedelta(hours=8))
-        for r in meetings[0].get("races") or []:
-            r_no = r.get("no")
-            pt = r.get("postTime")
-            if r_no is not None and pt:
-                dt = datetime.fromisoformat(str(pt).replace("Z", "+00:00")).astimezone(hk_tz)
-                times_map[int(r_no)] = dt.time()
-        return times_map
-    except Exception:
-        return {}
 
 @st.cache_resource
 def telegram_runtime_state():
@@ -1964,7 +1973,7 @@ with tab1:
         auto_date = f"{raw_date[:4]}-{raw_date[4:6]}-{raw_date[6:8]}"
     else:
         auto_date = datetime.now().strftime("%Y-%m-%d")
-    api_date = col_d.text_input("API 查詢日期 (YYYY-MM-DD)", value=auto_date, key=f"api_date_{prediction_signature}")
+    api_date = col_d.text_input("賽事日期 (YYYY-MM-DD)", value=auto_date, key=f"api_date_{prediction_signature}")
     try:
         race_date = datetime.strptime(api_date.strip(), "%Y-%m-%d").date()
     except ValueError:
@@ -1973,37 +1982,95 @@ with tab1:
 
     race_series = df_raw['賽事編號'].map(extract_race_no)
     races_available = sorted(int(x) for x in race_series.dropna().unique())
-    post_time_refresh_col, post_time_hint_col = st.columns([1.7, 4.3])
-    refresh_post_times = post_time_refresh_col.button(
-        "🔄 立即重新抓取開跑時間",
-        key=f"refresh_post_times_{api_date.strip()}_{venue_code}",
-        help="清除時間查詢快取，立即重新向 HKJC 查詢官方預定開跑時間。",
+    saved_manual_times, manual_times_load_error = load_manual_race_times(api_date.strip(), venue_code)
+    if manual_times_load_error:
+        st.warning(manual_times_load_error)
+    manual_post_times = {}
+    for race_key, time_text in saved_manual_times.items():
+        try:
+            manual_post_times[int(race_key)] = datetime.strptime(time_text, "%H:%M").time()
+        except (TypeError, ValueError):
+            st.warning(f"已保存的第 {race_key} 場時間格式無效（需 HH:MM），請重新輸入並儲存。")
+
+    st.markdown("#### 🕒 手動設定全日開跑時間")
+    st.caption("時間只會在你按下儲存後更新；程式不再自動向 HKJC 抓取或覆蓋時間。格式使用24小時制 HH:MM。")
+    manual_time_rows = [
+        {
+            "場次": race_no,
+            "手動開跑時間 (HH:MM)": manual_post_times.get(race_no).strftime("%H:%M") if race_no in manual_post_times else "",
+        }
+        for race_no in races_available
+    ]
+    manual_editor_key = f"manual_race_times_editor_{api_date.strip()}_{venue_code}"
+    edited_manual_times = st.data_editor(
+        pd.DataFrame(manual_time_rows, columns=["場次", "手動開跑時間 (HH:MM)"]),
+        key=manual_editor_key,
+        hide_index=True,
         use_container_width=True,
+        disabled=["場次"],
+        column_config={
+            "手動開跑時間 (HH:MM)": st.column_config.TextColumn(
+                "手動開跑時間 (HH:MM)", help="例如 12:35；請用24小時制。"
+            )
+        },
     )
-    if refresh_post_times:
-        fetch_race_post_times.clear()
-    post_times_map = fetch_race_post_times(api_date.strip(), venue_code)
-    post_time_hint_col.caption("自動查詢快取約10秒；若要即時重查，可按左側按鈕。")
+    save_times_col, times_status_col = st.columns([1.6, 4.4])
+    save_manual_times_clicked = save_times_col.button(
+        "💾 儲存全日開跑時間",
+        key=f"save_manual_race_times_{api_date.strip()}_{venue_code}",
+        use_container_width=True,
+        disabled=not GITHUB_CSV_ENABLED,
+        help="保存到GitHub設定的資料分支，供重開App後載回。",
+    )
+    if not GITHUB_CSV_ENABLED:
+        times_status_col.warning("GitHub儲存未啟用；時間只會保留在目前瀏覽器工作階段。")
+    else:
+        times_status_col.caption(
+            f"保存位置：{GITHUB_CSV_CONFIG['branch']} / {manual_race_time_path(api_date.strip(), venue_code)}"
+        )
+
+    if save_manual_times_clicked:
+        submitted_times = {}
+        invalid_time_rows = []
+        for _, edited_row in edited_manual_times.iterrows():
+            race_no = int(edited_row["場次"])
+            raw_time_text = edited_row["手動開跑時間 (HH:MM)"]
+            time_text = "" if pd.isna(raw_time_text) else str(raw_time_text).strip()
+            if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", time_text):
+                invalid_time_rows.append(race_no)
+            else:
+                submitted_times[race_no] = datetime.strptime(time_text, "%H:%M").time()
+        if invalid_time_rows:
+            st.error("請為以下場次輸入有效的24小時制時間（HH:MM）：" + ", ".join(map(str, invalid_time_rows)))
+        elif set(submitted_times) != set(races_available):
+            st.error("手動時間表場次與目前預測卡不一致；請重新載入賽卡後再儲存。")
+        else:
+            try:
+                save_manual_race_times(
+                    api_date.strip(), venue_code,
+                    {race_no: race_time.strftime("%H:%M") for race_no, race_time in submitted_times.items()},
+                )
+                load_manual_race_times.clear()
+                manual_post_times = submitted_times
+                st.success("全日開跑時間已保存；除非再次手動修改並儲存，否則不會更改。")
+            except Exception as exc:
+                st.error(f"儲存手動開跑時間失敗：{type(exc).__name__}: {exc}")
 
     st.markdown("#### 🤖 掛機自動換場")
     auto_next_col, auto_help_col = st.columns([1.5, 3.5])
     auto_next_race = auto_next_col.checkbox(
-        "啟用掛機：自動更新時間及場次", value=False, key="auto_next_race_enabled"
+        "啟用掛機：按手動時間自動切換場次", value=False, key="auto_next_race_enabled"
     )
     auto_next_interval = 10  # 固定10秒執行一次場次判斷
-    auto_help_col.caption("啟用後每10秒重跑畫面、檢查官方開跑時間並自動轉場；不會因此更新賠率。需保持此頁開啟，手機訊息另需啟用側欄Telegram通知。")
-    if auto_next_race:
-        if not post_times_map:
-            st.warning("暫時未取得HKJC官方開跑時間；系統會繼續重試，但未取得前不能準確自動換場。")
-        else:
-            missing_post_times = [r for r in races_available if int(r) not in post_times_map]
-            if missing_post_times:
-                st.warning(f"以下賽事未有官方開跑時間，換場判斷可能不完整：{', '.join(map(str, missing_post_times))}。")
-    if auto_next_race and post_times_map and races_available:
+    auto_help_col.caption("啟用後每10秒按你保存的手動開跑時間判斷並自動轉場；不會因此更新賠率。頁面仍需保持運作；手機訊息另需啟用側欄Telegram通知。")
+    missing_manual_times = [race_no for race_no in races_available if race_no not in manual_post_times]
+    if auto_next_race and missing_manual_times:
+        st.warning("尚未設定以下場次的手動開跑時間，無法自動判斷完整場次：" + ", ".join(map(str, missing_manual_times)))
+    if auto_next_race and not missing_manual_times and races_available:
         now_dt = datetime.now(hk_timezone)
         next_race = races_available[-1]
         for r_no in races_available:
-            pt = post_times_map.get(int(r_no))
+            pt = manual_post_times.get(int(r_no))
             if pt:
                 pt_dt = datetime.combine(race_date, pt).replace(tzinfo=hk_timezone) + timedelta(minutes=2)
                 if now_dt < pt_dt:
@@ -2045,19 +2112,20 @@ with tab1:
             f"已有AI分數 {int((selected_race_scored & selected_race_active).sum())}/{int(selected_race_active.sum())} 匹有效參賽馬。"
         )
 
-    auto_post_time = post_times_map.get(int(target_race), datetime.strptime("18:45", "%H:%M").time())
-    target_time = col_t.time_input(
-        "預定開跑時間（自動抓取）",
-        value=auto_post_time,
-        key=f"target_time_{api_date.strip()}_{venue_code}_{int(target_race)}_{auto_post_time:%H%M}"
-    )
+    target_time = manual_post_times.get(int(target_race))
+    if target_time is not None:
+        col_t.info(f"第 {int(target_race)} 場手動時間：{target_time:%H:%M}")
+    else:
+        col_t.warning(f"第 {int(target_race)} 場尚未設定手動時間")
 
-    target_datetime = datetime.combine(race_date, target_time).replace(tzinfo=hk_timezone)
-    target_iso = target_datetime.isoformat()
+    target_iso = (
+        datetime.combine(race_date, target_time).replace(tzinfo=hk_timezone).isoformat()
+        if target_time is not None else ""
+    )
 
     timer_html = r"""
     <div id="race-countdown" style="font: bold 30px monospace; text-align: center; padding: 8px;">
-      正在啟動倒數計時器…
+      請先輸入並儲存本場開跑時間
     </div>
     <script>
     const targetEpochMs = Date.parse("__TARGET_ISO__");
@@ -2094,7 +2162,12 @@ with tab1:
       }
     }
 
-    requestAnimationFrame(updateCountdown);
+    if (Number.isFinite(targetEpochMs)) {
+      requestAnimationFrame(updateCountdown);
+    } else {
+      timerElement.style.color = "#666";
+      timerElement.textContent = "請先輸入並儲存本場開跑時間";
+    }
     </script>
     """.replace("__TARGET_ISO__", target_iso)
 
@@ -2321,10 +2394,10 @@ with tab1:
         cur_race = int(target_race)
         tg_status_messages = []
 
-        # 逐場依官方開跑時間觸發；所選場次可用畫面上的手動時間覆寫。
+        # 逐場依保存的手動開跑時間觸發。
         # 以包含日期和場地的完整Race ID作唯一鍵，跨Session共享去重狀態。
         for race_no, (r_id, s_win, s_pla, q_txt) in race_tg_payloads.items():
-            race_post_time = target_time if int(race_no) == cur_race else post_times_map.get(int(race_no))
+            race_post_time = manual_post_times.get(int(race_no))
             if race_post_time is None:
                 continue
             post_dt = datetime.combine(race_date, race_post_time).replace(tzinfo=hk_timezone)
