@@ -619,6 +619,7 @@ if model_win_ranker_dynamic is not None: win_labels['新WIN排序器（Dynamic�
 if model_win is not None: win_labels['現行WIN分類器（Fixed）'] = 'legacy_fixed'
 win_default = next((i for i,k in enumerate(win_labels) if k == 'ranker_fixed'), 0)
 win_model_choice = st.sidebar.selectbox('2️⃣ WIN引擎（每場只選一匹）', list(win_labels) or ['無可用WIN模型'], index=win_default,
+    key='win_model_choice_default_fixed_v2',
     help='新WIN排序器直接學每場頭馬排序，機率以驗證期溫度校準後按場合計100%；現行分類器保留作比較。')
 win_mode = win_labels.get(win_model_choice, 'legacy_fixed')
 win_dynamic_form = win_mode == 'ranker_dynamic'
@@ -629,7 +630,7 @@ if model_place_fixed is not None: place_labels['新PLACE模型（Fixed）'] = 'p
 if model_place_dynamic is not None: place_labels['新PLACE模型（Dynamic）'] = 'place_dynamic'
 place_default = next((i for i,k in enumerate(place_labels) if k == 'place_dynamic'), 0)
 place_model_choice = st.sidebar.selectbox('3️⃣ PLACE引擎（入位排序）', list(place_labels) or ['無可用PLACE模型'], index=place_default,
-    key='place_model_choice_default_dynamic_v1',
+    key='place_model_choice_default_dynamic_v2',
     help='選擇舊版Dynamic或新版Fixed/Dynamic PLACE模型；此選擇會影響位置候選及以PLACE馬匹組合構成的QP。')
 place_mode = place_labels.get(place_model_choice, 'legacy_place_dynamic')
 place_dynamic_form = place_mode.endswith('dynamic')
@@ -639,7 +640,7 @@ if model_qp_fixed is not None: qp_labels['直接QP雙馬排序器（Fixed）'] =
 if model_qp_dynamic is not None: qp_labels['直接QP雙馬排序器（Dynamic）'] = 'qp_dynamic'
 qp_default = next((i for i,k in enumerate(qp_labels) if k == 'qp_dynamic'), 0)
 qp_choice = st.sidebar.selectbox('4️⃣ 位置Q/QP組合排序', list(qp_labels), index=qp_default,
-    key='qp_model_choice_default_dynamic_v1',
+    key='qp_model_choice_default_dynamic_v2',
     help='直接QP模型以歷史同場馬匹配對是否同時入位為目標；若模型不可用，保留PLACE前兩名組合。')
 qp_mode = qp_labels[qp_choice]
 qp_dynamic_form = qp_mode == 'qp_dynamic'
@@ -2172,11 +2173,6 @@ with tab1:
     """.replace("__TARGET_ISO__", target_iso)
 
     components.html(timer_html, height=70, scrolling=False)
-
-    with st.expander("🔊 HKJC 官方賽日收音機（現場評述）", expanded=False):
-        st.caption("選擇官方頁面上的語言並按播放。")
-        st.markdown("[在新分頁開啟 HKJC 官方賽日收音機](https://racing.hkjc.com/zh-hk/showcase/live)")
-        components.iframe("https://racing.hkjc.com/zh-hk/showcase/live", height=620, scrolling=True)
 
     # 控制列 1：自動更新與基準鎖定
     auto_col, interval_col, button_col, lock_col = st.columns([1.3, 1.3, 2.0, 2.0])
